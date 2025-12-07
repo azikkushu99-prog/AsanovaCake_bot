@@ -15,7 +15,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message, CallbackQuery, FSInputFile,
     InlineKeyboardButton, InlineKeyboardMarkup,
-    LabeledPrice, PreCheckoutQuery
+    LabeledPrice, PreCheckoutQuery, InputMediaPhoto
 )
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -39,6 +39,7 @@ DB_FILE = BASE_DIR / "users.json"
 GUIDE_FILE_ID = "BQACAgIAAxkBAANiaSv_cXbXKAwhCtmiIyVexd2jG9YAAhJ8AALKRGBJHrvdaDclSm02BA"
 CHEATSHEET_FILE_ID = "BQACAgIAAxkBAANkaSv_0JIzZ0VMSScSDnB0oFpkr4AAAhp8AALKRGBJv2pENruxl7I2BA"
 PRODUCT_FILE_ID = "BQACAgIAAxkBAAICB2kt0rzqvQpXCs4YQZ7PZGYE7uKyAAKYmAAC5vhwSROtzLW9rQoUNgQ"
+PD_AGREEMENT_FILE_ID = "BQACAgIAAxkBAAIGZGk1nRKl4OAalOMSkFOE_st36tWsAAJbkgACC1CoST42zP49garzNgQ"
 
 # FILE_ID содержания (6 картинок)
 CONTENT_FILE_IDS = [
@@ -70,10 +71,10 @@ PRICE_AMOUNT = 99900  # в копейках! 999₽ = 99900
 INSTAGRAM = "@your_instagram"
 
 # Таймеры (в секундах)
-DELAY_MSG2 = 14400  # 4 часа = 14400
-DELAY_MSG5 = 7200  # 2 часа = 7200
-DELAY_MSG6 = 43200  # 12 часов = 43200
-DELAY_MSG7 = 86400  # 24 часа = 86400
+DELAY_MSG2 = 300  # 5 минут после гайда
+DELAY_AUTO_CHEATSHEET = 300  # 5 минут после msg2 если не нажал кнопки
+DELAY_MSG5_6 = 180  # 3 минуты после шпаргалки
+DELAY_MSG7 = 43200  # 12 часов
 
 # ============== ТЕКСТЫ ==============
 TEXTS = {
@@ -278,7 +279,7 @@ async def send_invoice(chat_id: int):
         provider_token=YUKASSA_TOKEN,
         currency="RUB",
         prices=[LabeledPrice(label="Конструктор Тортов (PDF)", amount=PRICE_AMOUNT)],
-        need_email=True,  # Запросить email (для чека)
+        need_email=True,
         send_email_to_provider=True,
         start_parameter="buy",
         provider_data='{"receipt":{"items":[{"description":"Конструктор Тортов - сборник рецептов","quantity":"1.00","amount":{"value":"60.00","currency":"RUB"},"vat_code":1}]}}'
@@ -532,12 +533,23 @@ async def schedule_message(user_id: int, delay: int, message_key: str):
     try:
         if message_key == "msg2" and user["got_guide"] and not user["got_cheatsheet"]:
             await bot.send_message(user_id, TEXTS["msg2"], reply_markup=kb_msg2())
-        elif message_key == "msg5" and user["got_cheatsheet"] and not user["got_offer"]:
-            await bot.send_message(user_id, TEXTS["msg5"])
-        elif message_key == "msg6" and user["got_cheatsheet"] and not user["got_offer"]:
+            # Запускаем таймер на автоматическую отправку шпаргалки
+            asyncio.create_task(schedule_message(user_id, DELAY_AUTO_CHEATSHEET, "auto_cheatsheet"))
+
+        elif message_key == "auto_cheatsheet" and not user["got_cheatsheet"]:
+            # Автоматически отправляем шпаргалку если пользователь не нажал кнопки
+            update_user(user_id, got_cheatsheet=True)
+            await bot.send_message(user_id, TEXTS["msg4"])
+            await bot.send_document(user_id, CHEATSHEET_FILE_ID)
+            asyncio.create_task(schedule_message(user_id, DELAY_MSG5_6, "msg5_6"))
+
+        elif message_key == "msg5_6" and user["got_cheatsheet"] and not user["got_offer"]:
             update_user(user_id, got_offer=True)
+            await bot.send_message(user_id, TEXTS["msg5"])
+            await asyncio.sleep(1)  # небольшая пауза между сообщениями
             await bot.send_message(user_id, TEXTS["msg6"], reply_markup=kb_offer())
             asyncio.create_task(schedule_message(user_id, DELAY_MSG7, "msg7"))
+
         elif message_key == "msg7" and user["got_offer"] and not user["purchased"] and not user["got_reminder"]:
             update_user(user_id, got_reminder=True)
             await bot.send_message(user_id, TEXTS["msg7"], reply_markup=kb_reminder())
@@ -566,8 +578,12 @@ async def cmd_start(message: Message):
         "Привет! 👋🎂\n\n"
         "Рада видеть тебя здесь! Я — бот-помощник для кондитеров.\n\n"
         "У меня для тебя есть бесплатный подарок — гайд «Торт как искусство и бизнес» 🎁\n\n"
-        "Нажимая кнопку «Согласна/Согласен», ты подтверждаешь согласие на получение полезных материалов и рассылки ✉️",
+        "Нажимая кнопку «Согласна/Согласен», ты подтверждаешь согласие на получение полезных материалов, рассылки и обработку персональных данных ✉️",
         reply_markup=kb_agree()
+    )
+    await message.answer_document(
+        PD_AGREEMENT_FILE_ID,
+        caption="📋 Согласие на обработку персональных данных"
     )
 
 
@@ -590,13 +606,27 @@ async def cb_agree_mailing(callback: CallbackQuery):
 
 @router.callback_query(F.data == "ideas_yes")
 async def cb_ideas_yes(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    user = get_user(user_id)
+
     await callback.answer()
+
+    if user["got_cheatsheet"]:
+        return
+
     await callback.message.answer(TEXTS["msg3_yes"], reply_markup=kb_get_cheatsheet())
 
 
 @router.callback_query(F.data == "ideas_no")
 async def cb_ideas_no(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    user = get_user(user_id)
+
     await callback.answer()
+
+    if user["got_cheatsheet"]:
+        return
+
     await callback.message.answer(TEXTS["msg3_no"], reply_markup=kb_get_cheatsheet())
 
 
@@ -614,16 +644,13 @@ async def cb_get_cheatsheet(callback: CallbackQuery):
     update_user(user_id, got_cheatsheet=True)
     await callback.message.answer(TEXTS["msg4"])
     await callback.message.answer_document(CHEATSHEET_FILE_ID)
-    asyncio.create_task(schedule_message(user_id, DELAY_MSG5, "msg5"))
-    asyncio.create_task(schedule_message(user_id, DELAY_MSG6, "msg6"))
+    asyncio.create_task(schedule_message(user_id, DELAY_MSG5_6, "msg5_6"))
 
 
 @router.callback_query(F.data == "show_sample")
 async def cb_show_sample(callback: CallbackQuery):
     """Показать примеры рецептов — альбом из 8 картинок"""
     await callback.answer()
-
-    from aiogram.types import InputMediaPhoto
 
     media = [InputMediaPhoto(media=file_id) for file_id in SAMPLE_RECIPE_IDS]
 
@@ -646,8 +673,6 @@ async def cb_show_sample(callback: CallbackQuery):
 async def cb_show_content(callback: CallbackQuery):
     """Показать содержание — альбом из 6 картинок (мгновенно)"""
     await callback.answer()
-
-    from aiogram.types import InputMediaPhoto
 
     media = [InputMediaPhoto(media=file_id) for file_id in CONTENT_FILE_IDS]
 
